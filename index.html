@@ -38,6 +38,7 @@ button:disabled{opacity:.5}
     <button class="p" id="load">মডেল লোড করুন</button>
     <button id="unload" disabled>বন্ধ করুন</button>
   </div>
+  <label class="mut" style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="auto" style="width:auto"> অ্যাপ খুললে/ফিরে এলে শেষ মডেল নিজে লোড করো</label>
   <div class="bar" id="bar" style="display:none"><i id="fill"></i></div>
   <div class="mut" id="status">প্রস্তুত নয়</div>
 </div>
@@ -65,6 +66,7 @@ button:disabled{opacity:.5}
 <div class="card">
   <div class="mut">ফলাফল</div>
   <div id="out"></div>
+  <div class="mut" id="stats" style="margin-top:6px"></div>
   <div class="row">
     <button id="stop" disabled>⏹ থামান</button>
     <button id="copy">📄 কপি</button>
@@ -142,6 +144,8 @@ $('edit').onclick=()=>{const e=$('editor');const s=e.style.display==='none';e.st
 
 // ---------- শুরু ----------
 async function setup(){
+  try{ if(localStorage.getItem('ver')!=='3'){ localStorage.removeItem('lastModel'); localStorage.setItem('ver','3') } }catch{}
+  try{ navigator.storage&&navigator.storage.persist&&navigator.storage.persist() }catch{}
   renderMenu();
   try{ hasGPU = !!navigator.gpu && !!(await navigator.gpu.requestAdapter()); }catch{ hasGPU=false }
   const sel=$('model');
@@ -153,19 +157,28 @@ async function setup(){
         .filter(m=>/q4f16/.test(m.model_id) && !/-1k$/.test(m.model_id) && (m.vram_required_MB||0)<4200 && /Qwen|gemma|Llama-3\.2|Phi-3\.5|SmolLM/i.test(m.model_id))
         .sort((a,b)=>(a.vram_required_MB||0)-(b.vram_required_MB||0));
       list.forEach(m=>{const o=document.createElement('option');o.value='w:'+m.model_id;o.textContent=`${m.model_id.replace('-MLC','')} (~${Math.round((m.vram_required_MB||0)/100)/10} GB)`;sel.appendChild(o)});
-      const pref=['Qwen2.5-3B-Instruct-q4f16_1-MLC','Qwen2.5-1.5B-Instruct-q4f16_1-MLC'];
+      const pref=['Qwen2.5-1.5B-Instruct-q4f16_1-MLC','Qwen2.5-3B-Instruct-q4f16_1-MLC'];
       for(const p of pref){const o=[...sel.options].find(o=>o.value==='w:'+p);if(o){sel.value=o.value;break}}
     }catch(e){ hasGPU=false; log('WebLLM import failed: '+e.message); $('status').textContent='WebLLM লোড হয়নি, CPU মোডে যাচ্ছি' }
   }
   if(!hasGPU){ $('eng').textContent='CPU (wllama)'; }
   GGUF.forEach(g=>{const o=document.createElement('option');o.value=g.id;o.textContent=g.label;sel.appendChild(o)});
-  if(!hasGPU) sel.value='g:qwen3b';
+  if(!hasGPU) sel.value='g:qwen1.5b';
   try{const last=localStorage.getItem('lastModel');if(last&&[...sel.options].some(o=>o.value===last))sel.value=last}catch{}
   const q=new URLSearchParams(location.search);
   const t=[q.get('title'),q.get('text'),q.get('url')].filter(Boolean).join('\n');
-  if(t){$('src').value=t; history.replaceState(null,'',location.pathname)}
+  try{ $('src').value=localStorage.getItem('src')||''; const o=localStorage.getItem('out'); if(o) $('out').textContent=o }catch{}
+  if(t){$('src').value=t; saveSrc(); history.replaceState(null,'',location.pathname)}
   if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+  let auto=true; try{ auto=localStorage.getItem('auto')!=='0' }catch{}
+  $('auto').checked=auto;
+  $('auto').onchange=()=>{try{localStorage.setItem('auto',$('auto').checked?'1':'0')}catch{}};
+  let last=null; try{ last=localStorage.getItem('lastModel') }catch{}
+  if(auto && last && [...sel.options].some(o=>o.value===last)){ sel.value=last; log('স্বয়ংক্রিয় লোড: '+last); loadUI() }
 }
+function saveSrc(){try{localStorage.setItem('src',$('src').value)}catch{}}
+function saveOut(){try{localStorage.setItem('out',$('out').textContent)}catch{}}
+$('src').addEventListener('input',saveSrc);
 
 // ---------- মডেল লোড ----------
 function prog(p,txt){ $('bar').style.display='block'; $('fill').style.width=Math.round(p*100)+'%'; $('status').textContent=txt }
@@ -207,27 +220,58 @@ async function doLoad(v){
   prog(1,'✅ মডেল প্রস্তুত'); $('unload').disabled=false;
 }
 
-$('load').onclick=async()=>{
+async function loadUI(){
   $('load').disabled=true;
   try{ await loadModel($('model').value) }
   catch(e){ engine=null; kind=null; log('লোড ব্যর্থ: '+(e.message||e)); $('status').textContent='❌ লোড ব্যর্থ: '+(e.message||e) }
   $('load').disabled=false;
-};
+}
+$('load').onclick=loadUI;
+
+// ---------- ফিরে এলে মডেল যাচাই / দরকারে আবার লোড ----------
+let checking=false;
+document.addEventListener('visibilitychange',async()=>{
+  if(document.visibilityState!=='visible'||busy||loading||checking) return;
+  let last=null; try{ last=localStorage.getItem('lastModel') }catch{}
+  if(!engine){ if($('auto').checked&&last){ log('ফিরে এসে দেখি মডেল নেই, লোড করছি'); loadUI() } return }
+  if(kind!=='webllm') return;
+  checking=true; busy=true;
+  try{
+    await engine.chat.completions.create({messages:[{role:'user',content:'hi'}],max_tokens:1,stream:false,temperature:0});
+    log('ফিরে আসার পর যাচাই: মডেল ঠিক আছে');
+  }catch(e){
+    log('ফিরে আসার পর মডেল হারিয়ে গেছে: '+(e.message||e));
+    await unloadEngine(); $('unload').disabled=true; $('status').textContent='⚠️ মডেল মেমোরি থেকে বন্ধ হয়ে গিয়েছিল';
+    busy=false; checking=false;
+    if($('auto').checked) loadUI();
+    return;
+  }
+  busy=false; checking=false;
+});
 $('unload').onclick=async()=>{await unloadEngine();$('unload').disabled=true;$('status').textContent='মডেল বন্ধ করা হয়েছে';$('bar').style.display='none'};
 
 // ---------- চালানো ----------
 async function generate(sys,user){
   const out=$('out');
   if(kind==='webllm'){
-    const ch=await engine.chat.completions.create({messages:[{role:'system',content:sys},{role:'user',content:user}],stream:true,temperature:0.7,max_tokens:1024});
+    const t0=performance.now(); let tFirst=0, n=0, usage=null, lastSave=0;
+    const ch=await engine.chat.completions.create({messages:[{role:'system',content:sys},{role:'user',content:user}],stream:true,stream_options:{include_usage:true},temperature:0.7,max_tokens:1024});
     let first=true;
     for await(const c of ch){
+      if(c.usage) usage=c.usage;
       if(abort){ try{engine.interruptGenerate()}catch{} break }
-      const d=c.choices[0]?.delta?.content||'';
-      if(d){ if(first){out.textContent='';first=false} out.textContent+=d }
+      const d=c.choices&&c.choices[0]?.delta?.content||'';
+      if(d){ if(first){out.textContent='';first=false;tFirst=performance.now()} n++; out.textContent+=d; if(performance.now()-lastSave>2000){lastSave=performance.now();saveOut()} }
     }
+    const tEnd=performance.now();
+    const ex=usage&&usage.extra||{};
+    const dec=ex.decode_tokens_per_s||(tFirst&&n>1?(n-1)/((tEnd-tFirst)/1000):0);
+    const ttft=tFirst?((tFirst-t0)/1000):0;
+    const msg='⏱ প্রথম শব্দ আসতে '+ttft.toFixed(1)+' সেকেন্ড · গতি '+(dec?dec.toFixed(1):'?')+' টোকেন/সেকেন্ড · মোট '+((tEnd-t0)/1000).toFixed(0)+' সেকেন্ড'+(usage?' · '+usage.completion_tokens+' টোকেন':'');
+    $('stats').textContent=msg; log(msg);
   }else{
     const prompt=`<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n`;
+    const t0=performance.now();
     const ac=new AbortController();
     const iv=setInterval(()=>{if(abort)ac.abort()},200);
     try{
@@ -236,19 +280,19 @@ async function generate(sys,user){
         out.textContent=txt.replace(/<\|im_end\|>[\s\S]*/,'');
       }});
     }catch(e){ if(!abort) throw e }
-    finally{ clearInterval(iv) }
+    finally{ clearInterval(iv); const m='⏱ মোট '+((performance.now()-t0)/1000).toFixed(0)+' সেকেন্ড'; $('stats').textContent=m; log(m) }
   }
 }
 
 async function run(instr,allowEmpty){
-  if(busy) return;
+  if(busy){ if(checking) $('out').textContent='⏳ মডেল যাচাই চলছে, কয়েক সেকেন্ড পরে আবার চাপুন'; return }
   let text=$('src').value.trim();
   if(!text&&!allowEmpty){$('out').textContent='⚠️ উপরের "লেখা" ঘরটি খালি। আগে লেখা দিন, অথবা নিচের নির্দেশ ঘরে সরাসরি প্রশ্ন লিখে "চালান" চাপুন।';return}
   let note='';
   if(text.length>MAX_CHARS){text=text.slice(0,MAX_CHARS);note='(লেখা বেশি লম্বা, প্রথম '+MAX_CHARS+' অক্ষর নেওয়া হয়েছে)\n\n'}
   const sys='তুমি একজন সহায়ক সহকারী। ব্যবহারকারী বাংলায় লিখলে বাংলায় উত্তর দাও।';
   const user=text?instr+'\n\n---\n'+text:instr;
-  busy=true; abort=false; $('stop').disabled=false; $('out').textContent=note+'⏳ ...';
+  busy=true; abort=false; $('stats').textContent=''; $('stop').disabled=false; $('out').textContent=note+'⏳ ...';
   await keepAwake(true);
   try{
     for(let attempt=0;attempt<2;attempt++){
@@ -268,14 +312,14 @@ async function run(instr,allowEmpty){
         break;
       }
     }
-  } finally { busy=false; $('stop').disabled=true; keepAwake(false) }
+  } finally { busy=false; $('stop').disabled=true; keepAwake(false); saveOut() }
 }
 $('runc').onclick=()=>{const c=$('custom').value.trim(); if(c) run(c,true)};
-$('stop').onclick=()=>{abort=true};
+$('stop').onclick=()=>{abort=true; try{ if(kind==='webllm'&&engine) engine.interruptGenerate() }catch{}};
 
 // ---------- অন্যান্য ----------
-$('paste').onclick=async()=>{try{$('src').value=await navigator.clipboard.readText()}catch{$('status').textContent='ক্লিপবোর্ড অনুমতি দিন'}};
-$('clear').onclick=()=>{$('src').value='';$('out').textContent=''};
+$('paste').onclick=async()=>{try{$('src').value=await navigator.clipboard.readText();saveSrc()}catch{$('status').textContent='ক্লিপবোর্ড অনুমতি দিন'}};
+$('clear').onclick=()=>{$('src').value='';$('out').textContent='';$('stats').textContent='';saveSrc();saveOut()};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('out').textContent);$('status').textContent='কপি হয়েছে'}catch{}};
 $('share').onclick=async()=>{try{await navigator.share({text:$('out').textContent})}catch{}};
 setup();
