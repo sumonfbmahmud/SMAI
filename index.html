@@ -72,6 +72,10 @@ button:disabled{opacity:.5}
   </div>
 </div>
 
+<details class="card"><summary class="mut">🛠 লগ (সমস্যা হলে এটা কপি করে পাঠান)</summary>
+<pre id="log" style="white-space:pre-wrap;font-size:11px;max-height:200px;overflow:auto;margin:8px 0 0"></pre>
+<div class="row"><button id="copylog">লগ কপি</button></div></details>
+
 <script type="module">
 const $ = id => document.getElementById(id);
 const WEBLLM = 'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.79/+esm';
@@ -92,10 +96,26 @@ const DEFAULT_MENU = [
   {n:'English', p:'Translate the following text into natural English.'},
   {n:'ভুল ঠিক করো', p:'নিচের লেখার বানান ও ব্যাকরণ ঠিক করে দাও।'}
 ];
+const MAX_CHARS = 3500;
 let menu = (()=>{try{return JSON.parse(localStorage.getItem('menu'))||DEFAULT_MENU}catch{return DEFAULT_MENU}})();
-let engine=null, kind=null, busy=false, abort=false, webllm=null, hasGPU=false;
+let engine=null, kind=null, busy=false, abort=false, webllm=null, hasGPU=false, loading=null, wake=null;
 
-// ---------- menu ----------
+// ---------- লগ ----------
+function log(m){const l=$('log');l.textContent+=new Date().toLocaleTimeString()+'  '+m+'\n';l.scrollTop=l.scrollHeight}
+for(const k of ['error','warn']){const o=console[k].bind(console);console[k]=(...a)=>{try{log(k[0].toUpperCase()+': '+a.map(x=>x&&x.message?x.message:String(x)).join(' ').slice(0,300))}catch{}o(...a)}}
+window.addEventListener('unhandledrejection',e=>log('Unhandled: '+(e.reason&&e.reason.message||e.reason)));
+window.addEventListener('error',e=>log('JS error: '+e.message));
+$('copylog').onclick=async()=>{try{await navigator.clipboard.writeText($('log').textContent)}catch{}};
+
+// ---------- স্ক্রিন জাগিয়ে রাখা (স্ক্রিন বন্ধ হলে GPU মডেল হারিয়ে যায়) ----------
+async function keepAwake(on){
+  try{
+    if(on&&!wake&&navigator.wakeLock){wake=await navigator.wakeLock.request('screen');wake.addEventListener('release',()=>{wake=null})}
+    if(!on&&wake){await wake.release();wake=null}
+  }catch{}
+}
+
+// ---------- মেন্যু ----------
 function renderMenu(){
   $('menu').innerHTML='';
   menu.forEach(m=>{const b=document.createElement('button');b.textContent=m.n;b.onclick=()=>run(m.p);$('menu').appendChild(b)});
@@ -120,7 +140,7 @@ function renderEditor(){
 function save(){try{localStorage.setItem('menu',JSON.stringify(menu))}catch{} renderMenu()}
 $('edit').onclick=()=>{const e=$('editor');const s=e.style.display==='none';e.style.display=s?'block':'none';if(s)renderEditor()};
 
-// ---------- setup ----------
+// ---------- শুরু ----------
 async function setup(){
   renderMenu();
   try{ hasGPU = !!navigator.gpu && !!(await navigator.gpu.requestAdapter()); }catch{ hasGPU=false }
@@ -132,79 +152,128 @@ async function setup(){
       const list = webllm.prebuiltAppConfig.model_list
         .filter(m=>/q4f16/.test(m.model_id) && !/-1k$/.test(m.model_id) && (m.vram_required_MB||0)<4200 && /Qwen|gemma|Llama-3\.2|Phi-3\.5|SmolLM/i.test(m.model_id))
         .sort((a,b)=>(a.vram_required_MB||0)-(b.vram_required_MB||0));
-      const pref=['Qwen2.5-3B-Instruct-q4f16_1-MLC','Qwen2.5-1.5B-Instruct-q4f16_1-MLC'];
       list.forEach(m=>{const o=document.createElement('option');o.value='w:'+m.model_id;o.textContent=`${m.model_id.replace('-MLC','')} (~${Math.round((m.vram_required_MB||0)/100)/10} GB)`;sel.appendChild(o)});
+      const pref=['Qwen2.5-3B-Instruct-q4f16_1-MLC','Qwen2.5-1.5B-Instruct-q4f16_1-MLC'];
       for(const p of pref){const o=[...sel.options].find(o=>o.value==='w:'+p);if(o){sel.value=o.value;break}}
-    }catch(e){ hasGPU=false; $('status').textContent='WebLLM লোড হয়নি, CPU মোডে যাচ্ছি: '+e.message }
+    }catch(e){ hasGPU=false; log('WebLLM import failed: '+e.message); $('status').textContent='WebLLM লোড হয়নি, CPU মোডে যাচ্ছি' }
   }
   if(!hasGPU){ $('eng').textContent='CPU (wllama)'; }
   GGUF.forEach(g=>{const o=document.createElement('option');o.value=g.id;o.textContent=g.label;sel.appendChild(o)});
   if(!hasGPU) sel.value='g:qwen3b';
   try{const last=localStorage.getItem('lastModel');if(last&&[...sel.options].some(o=>o.value===last))sel.value=last}catch{}
-  // shared text
   const q=new URLSearchParams(location.search);
   const t=[q.get('title'),q.get('text'),q.get('url')].filter(Boolean).join('\n');
   if(t){$('src').value=t; history.replaceState(null,'',location.pathname)}
   if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 }
 
-// ---------- load ----------
+// ---------- মডেল লোড ----------
 function prog(p,txt){ $('bar').style.display='block'; $('fill').style.width=Math.round(p*100)+'%'; $('status').textContent=txt }
+
+async function unloadEngine(){
+  const e=engine,k=kind; engine=null; kind=null;
+  try{ if(k==='webllm'&&e) await e.unload(); if(k==='wllama'&&e) await e.exit() }catch{}
+}
+
+function loadModel(v){
+  if(loading) return loading;
+  loading = doLoad(v).finally(()=>{loading=null; keepAwake(false)});
+  return loading;
+}
+
+async function doLoad(v){
+  await keepAwake(true);
+  await unloadEngine();
+  log('লোড শুরু: '+v);
+  prog(0,'শুরু হচ্ছে…');
+  if(v.startsWith('w:')){
+    if(!webllm) throw new Error('WebLLM পাওয়া যায়নি');
+    const e = await webllm.CreateMLCEngine(v.slice(2),{initProgressCallback:r=>{
+      const pc=Math.round((r.progress||0)*100);
+      prog(r.progress||0, pc+'% — '+(r.text||'').slice(0,90));
+    }});
+    engine=e; kind='webllm';
+    // সত্যিই কাজ করছে কি না যাচাই
+    prog(0.99,'যাচাই করা হচ্ছে (GPU-তে পরীক্ষা)…');
+    await e.chat.completions.create({messages:[{role:'user',content:'hi'}],max_tokens:2,stream:false,temperature:0});
+  }else{
+    const {Wllama}=await import(WLLAMA);
+    const g=GGUF.find(x=>x.id===v); const w=new Wllama(WLLAMA_WASM);
+    await w.loadModelFromHF(g.repo,g.file,{n_ctx:4096,progressCallback:({loaded,total})=>prog(loaded/total,`ডাউনলোড ${Math.round(loaded/1048576)}/${Math.round(total/1048576)} MB`)});
+    engine=w; kind='wllama';
+  }
+  try{localStorage.setItem('lastModel',v)}catch{}
+  log('লোড সম্পন্ন');
+  prog(1,'✅ মডেল প্রস্তুত'); $('unload').disabled=false;
+}
+
 $('load').onclick=async()=>{
-  const v=$('model').value; $('load').disabled=true; $('status').textContent='শুরু হচ্ছে…';
-  try{
-    await unloadEngine();
-    if(v.startsWith('w:')){
-      engine = await webllm.CreateMLCEngine(v.slice(2),{initProgressCallback:r=>prog(r.progress||0,r.text||'')});
-      kind='webllm';
-    }else{
-      const {Wllama}=await import(WLLAMA);
-      const g=GGUF.find(x=>x.id===v); const w=new Wllama(WLLAMA_WASM);
-      await w.loadModelFromHF(g.repo,g.file,{n_ctx:4096,progressCallback:({loaded,total})=>prog(loaded/total,`ডাউনলোড ${Math.round(loaded/1048576)}/${Math.round(total/1048576)} MB`)});
-      engine=w; kind='wllama';
-    }
-    try{localStorage.setItem('lastModel',v)}catch{}
-    prog(1,'✅ মডেল প্রস্তুত'); $('unload').disabled=false;
-  }catch(e){ $('status').textContent='ত্রুটি: '+(e.message||e); engine=null }
+  $('load').disabled=true;
+  try{ await loadModel($('model').value) }
+  catch(e){ engine=null; kind=null; log('লোড ব্যর্থ: '+(e.message||e)); $('status').textContent='❌ লোড ব্যর্থ: '+(e.message||e) }
   $('load').disabled=false;
 };
-async function unloadEngine(){
-  try{ if(kind==='webllm'&&engine) await engine.unload(); if(kind==='wllama'&&engine) await engine.exit() }catch{}
-  engine=null; kind=null;
-}
 $('unload').onclick=async()=>{await unloadEngine();$('unload').disabled=true;$('status').textContent='মডেল বন্ধ করা হয়েছে';$('bar').style.display='none'};
 
-// ---------- run ----------
+// ---------- চালানো ----------
+async function generate(sys,user){
+  const out=$('out');
+  if(kind==='webllm'){
+    const ch=await engine.chat.completions.create({messages:[{role:'system',content:sys},{role:'user',content:user}],stream:true,temperature:0.7,max_tokens:1024});
+    let first=true;
+    for await(const c of ch){
+      if(abort){ try{engine.interruptGenerate()}catch{} break }
+      const d=c.choices[0]?.delta?.content||'';
+      if(d){ if(first){out.textContent='';first=false} out.textContent+=d }
+    }
+  }else{
+    const prompt=`<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n`;
+    const ac=new AbortController();
+    const iv=setInterval(()=>{if(abort)ac.abort()},200);
+    try{
+      await engine.createCompletion(prompt,{nPredict:700,sampling:{temp:0.7,top_p:0.9},abortSignal:ac.signal,onNewToken:(t,piece,cur)=>{
+        const txt=typeof cur==='string'?cur:new TextDecoder().decode(cur);
+        out.textContent=txt.replace(/<\|im_end\|>[\s\S]*/,'');
+      }});
+    }catch(e){ if(!abort) throw e }
+    finally{ clearInterval(iv) }
+  }
+}
+
 async function run(instr,allowEmpty){
-  if(!engine){$('out').textContent='⚠️ আগে উপরে "মডেল লোড করুন" চাপুন';return}
-  if(busy)return;
-  const text=$('src').value.trim();
+  if(busy) return;
+  let text=$('src').value.trim();
   if(!text&&!allowEmpty){$('out').textContent='⚠️ উপরের "লেখা" ঘরটি খালি। আগে লেখা দিন, অথবা নিচের নির্দেশ ঘরে সরাসরি প্রশ্ন লিখে "চালান" চাপুন।';return}
-  busy=true; abort=false; $('stop').disabled=false; $('out').textContent='⏳ ভাবছি…';
-  let first=true;
+  let note='';
+  if(text.length>MAX_CHARS){text=text.slice(0,MAX_CHARS);note='(লেখা বেশি লম্বা, প্রথম '+MAX_CHARS+' অক্ষর নেওয়া হয়েছে)\n\n'}
   const sys='তুমি একজন সহায়ক সহকারী। ব্যবহারকারী বাংলায় লিখলে বাংলায় উত্তর দাও।';
   const user=text?instr+'\n\n---\n'+text:instr;
+  busy=true; abort=false; $('stop').disabled=false; $('out').textContent=note+'⏳ ...';
+  await keepAwake(true);
   try{
-    if(kind==='webllm'){
-      const ch=await engine.chat.completions.create({messages:[{role:'system',content:sys},{role:'user',content:user}],stream:true,temperature:0.7,max_tokens:1024});
-      for await(const c of ch){ if(abort){engine.interruptGenerate();break} if(first){$('out').textContent='';first=false} $('out').textContent+=c.choices[0]?.delta?.content||'' }
-    }else{
-      const prompt=`<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n`;
-      const ac=new AbortController();
-      const iv=setInterval(()=>{if(abort)ac.abort()},200);
-      let acc='';
+    for(let attempt=0;attempt<2;attempt++){
       try{
-        await engine.createCompletion(prompt,{nPredict:700,sampling:{temp:0.7,top_p:0.9},abortSignal:ac.signal,onNewToken:(t,piece,cur)=>{acc=cur;$('out').textContent=new TextDecoder().decode(cur).replace(/<\|im_end\|>.*/s,'')}});
-      }catch(e){ if(!abort) throw e }
-      clearInterval(iv);
+        if(!engine){ $('out').textContent='⏳ মডেল লোড হচ্ছে, অপেক্ষা করুন… (উপরে অগ্রগতি দেখুন)'; await loadModel($('model').value) }
+        $('out').textContent='⏳ ভাবছি…';
+        await generate(sys,user);
+        break;
+      }catch(e){
+        const msg=e.message||String(e);
+        log('রান ত্রুটি: '+msg);
+        if(attempt===0 && /not loaded|device|lost|dispose|unload|reload/i.test(msg)){
+          $('out').textContent='⚠️ মডেল মেমোরি থেকে বন্ধ হয়ে গিয়েছিল, নিজে থেকে আবার লোড করছি…';
+          engine=null; kind=null; continue;
+        }
+        $('out').textContent+='\n❌ ত্রুটি: '+msg+'\n(নিচের লগ দেখুন। ছোট মডেল (1.5B) চেষ্টা করতে পারেন।)';
+        break;
+      }
     }
-  }catch(e){ $('out').textContent+='\n[ত্রুটি: '+(e.message||e)+']' }
-  busy=false; $('stop').disabled=true;
+  } finally { busy=false; $('stop').disabled=true; keepAwake(false) }
 }
 $('runc').onclick=()=>{const c=$('custom').value.trim(); if(c) run(c,true)};
 $('stop').onclick=()=>{abort=true};
 
-// ---------- misc ----------
+// ---------- অন্যান্য ----------
 $('paste').onclick=async()=>{try{$('src').value=await navigator.clipboard.readText()}catch{$('status').textContent='ক্লিপবোর্ড অনুমতি দিন'}};
 $('clear').onclick=()=>{$('src').value='';$('out').textContent=''};
 $('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('out').textContent);$('status').textContent='কপি হয়েছে'}catch{}};
