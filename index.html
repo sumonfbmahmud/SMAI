@@ -175,18 +175,19 @@ async function unloadEngine(){
 $('unload').onclick=async()=>{await unloadEngine();$('unload').disabled=true;$('status').textContent='মডেল বন্ধ করা হয়েছে';$('bar').style.display='none'};
 
 // ---------- run ----------
-async function run(instr){
-  if(!engine){$('status').textContent='আগে মডেল লোড করুন';return}
+async function run(instr,allowEmpty){
+  if(!engine){$('out').textContent='⚠️ আগে উপরে "মডেল লোড করুন" চাপুন';return}
   if(busy)return;
   const text=$('src').value.trim();
-  if(!text){$('status').textContent='লেখার ঘরটি খালি';return}
-  busy=true; abort=false; $('stop').disabled=false; $('out').textContent='';
+  if(!text&&!allowEmpty){$('out').textContent='⚠️ উপরের "লেখা" ঘরটি খালি। আগে লেখা দিন, অথবা নিচের নির্দেশ ঘরে সরাসরি প্রশ্ন লিখে "চালান" চাপুন।';return}
+  busy=true; abort=false; $('stop').disabled=false; $('out').textContent='⏳ ভাবছি…';
+  let first=true;
   const sys='তুমি একজন সহায়ক সহকারী। ব্যবহারকারী বাংলায় লিখলে বাংলায় উত্তর দাও।';
-  const user=instr+'\n\n---\n'+text;
+  const user=text?instr+'\n\n---\n'+text:instr;
   try{
     if(kind==='webllm'){
       const ch=await engine.chat.completions.create({messages:[{role:'system',content:sys},{role:'user',content:user}],stream:true,temperature:0.7,max_tokens:1024});
-      for await(const c of ch){ if(abort){engine.interruptGenerate();break} $('out').textContent+=c.choices[0]?.delta?.content||'' }
+      for await(const c of ch){ if(abort){engine.interruptGenerate();break} if(first){$('out').textContent='';first=false} $('out').textContent+=c.choices[0]?.delta?.content||'' }
     }else{
       const prompt=`<|im_start|>system\n${sys}<|im_end|>\n<|im_start|>user\n${user}<|im_end|>\n<|im_start|>assistant\n`;
       const ac=new AbortController();
@@ -200,7 +201,7 @@ async function run(instr){
   }catch(e){ $('out').textContent+='\n[ত্রুটি: '+(e.message||e)+']' }
   busy=false; $('stop').disabled=true;
 }
-$('runc').onclick=()=>{const c=$('custom').value.trim(); if(c) run(c)};
+$('runc').onclick=()=>{const c=$('custom').value.trim(); if(c) run(c,true)};
 $('stop').onclick=()=>{abort=true};
 
 // ---------- misc ----------
